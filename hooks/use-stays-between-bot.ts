@@ -82,9 +82,15 @@ interface OpenContractResponse {
     status?: string;
     profit?: number | string;
     payout?: number | string;
+    bid_price?: number | string;
+    buy_price?: number | string;
+    current_spot?: number | string;
+    high_barrier?: number | string;
+    low_barrier?: number | string;
+    is_valid_to_sell?: number | boolean;
     date_expiry?: number;
     is_expired?: number;
-    is_sold?: number;
+    is_sold?: number | boolean;
     contract_id?: number;
   };
 }
@@ -109,6 +115,10 @@ function finiteNumber(value: unknown): number | undefined {
   if (typeof value !== 'number' && typeof value !== 'string') return undefined;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function roundStake(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
 function parseBarrierLimit(value: unknown, sign: '+' | '-'): BarrierLimit | null {
@@ -266,6 +276,7 @@ export function useStaysBetweenBot({
   const latestQuoteRef = useRef<number | null>(null);
   const isActiveRef = useRef(false);
   const tradeInProgressRef = useRef(false);
+  const sellInFlightRef = useRef(false);
   const lastSettlementRef = useRef(0);
   const openContractRef = useRef<OpenContract | null>(null);
   const cleanupSettlementRef = useRef<(() => void) | null>(null);
@@ -422,7 +433,8 @@ export function useStaysBetweenBot({
   }, []);
 
   const finishTrade = useCallback((
-    poc: NonNullable<OpenContractResponse['proposal_open_contract']>
+    poc: NonNullable<OpenContractResponse['proposal_open_contract']>,
+    earlySaleRequested: boolean
   ) => {
     const settled = poc.status === 'won' || poc.status === 'lost' ||
       !!poc.is_expired || !!poc.is_sold;
@@ -438,17 +450,20 @@ export function useStaysBetweenBot({
       const payout = poc.status === 'lost' ? 0 : finiteNumber(poc.payout) ?? 0;
       setStats((current) => ({
         totalTrades: current.totalTrades + 1,
-        wins: current.wins + (poc.status === 'won' ? 1 : 0),
-        losses: current.losses + (poc.status === 'lost' ? 1 : 0),
+        wins: current.wins + (realizedProfit > 0 ? 1 : 0),
+        losses: current.losses + (realizedProfit < 0 ? 1 : 0),
         netProfit: current.netProfit + realizedProfit,
       }));
-      setStatus(`${poc.status === 'won' ? 'Won' : 'Lost'} — payout ${payout.toFixed(2)} USD, P&L ${realizedProfit >= 0 ? '+' : ''}${realizedProfit.toFixed(2)} USD.`);
+      setStatus(earlySaleRequested && realizedProfit > 0
+        ? `Early profit locked: +$${realizedProfit.toFixed(2)} (sold before 2m expiry) — next round in 2.5s.`
+        : `${realizedProfit > 0 ? 'Won' : 'Lost'} — payout ${payout.toFixed(2)} USD, P&L ${realizedProfit >= 0 ? '+' : ''}${realizedProfit.toFixed(2)} USD.`);
     }
 
     lastSettlementRef.current = Date.now();
     setOpenContract(null);
     openContractRef.current = null;
     tradeInProgressRef.current = false;
+    sellInFlightRef.current = false;
     cleanupSettlementRef.current?.();
     cleanupSettlementRef.current = null;
     return true;
@@ -486,6 +501,7 @@ export function useStaysBetweenBot({
       return;
     }
     tradeInProgressRef.current = true;
+    sellInFlightRef.current = false;
     setIsBuying(true);
     setError(null);
     setStatus('Calm compression confirmed. Requesting a RANGE proposal…');
@@ -493,6 +509,7 @@ export function useStaysBetweenBot({
     let unsubscribe = () => {};
     let settled = false;
     let boughtContractId: number | null = null;
+    let earlySaleRequested = false;
 
     const cleanup = () => {
       if (watchdog) clearTimeout(watchdog);
@@ -531,7 +548,45 @@ export function useStaysBetweenBot({
         setOpenContract(nextOpenContract);
         openContractRef.current = nextOpenContract;
       }
-      if (!settled && finishTrade(poc)) {
+      if (
+        !settled &&
+        poc.status === 'open' &&
+        !poc.is_sold &&
+        boughtContractId !== null &&
+        poc.contract_id === boughtContractId
+      ) {
+        const buyPrice = finiteNumber(poc.buy_price) ?? stakeValue;
+        const liveProfit = roundStake(Number(poc.bid_price ?? 0) - buyPrice);
+        const canSell = poc.is_valid_to_sell === 1 || poc.is_valid_to_sell === true;
+        const profitLock = liveProfit >= roundStake(stakeValue * 0.2);
+        const currentSpot = finiteNumber(poc.current_spot);
+        const highBarrier = finiteNumber(poc.high_barrier);
+        const lowBarrier = finiteNumber(poc.low_barrier);
+        const barrierWidth = highBarrier !== undefined && lowBarrier !== undefined
+          ? highBarrier - lowBarrier
+          : 0;
+        const barrierDanger = liveProfit > 0.02 &&
+          currentSpot !== undefined &&
+          highBarrier !== undefined &&
+          lowBarrier !== undefined &&
+          barrierWidth > 0 &&
+          (currentSpot >= highBarrier - barrierWidth * 0.2 ||
+            currentSpot <= lowBarrier + barrierWidth * 0.2);
+
+        if (canSell && (profitLock || barrierDanger) && !sellInFlightRef.current) {
+          sellInFlightRef.current = true;
+          earlySaleRequested = true;
+          void ws.send({ sell: boughtContractId, price: 0 }).catch((sellError: unknown) => {
+            if (settled) return;
+            sellInFlightRef.current = false;
+            earlySaleRequested = false;
+            setError(getErrorMessage(sellError));
+            setStatus('Early RANGE exit failed; continuing to manage the open contract.');
+            console.error('[useStaysBetweenBot] early sell failed', sellError);
+          });
+        }
+      }
+      if (!settled && finishTrade(poc, earlySaleRequested)) {
         settled = true;
       }
     };
