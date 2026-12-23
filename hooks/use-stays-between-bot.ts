@@ -103,7 +103,7 @@ interface TicksHistoryResponse {
 }
 
 interface ProposalResponse {
-  proposal?: { id?: string };
+  proposal?: { id?: string; payout?: number | string };
 }
 
 interface BuyResponse {
@@ -260,6 +260,20 @@ function clampRelativeOffset(value: number, limit: BarrierLimit): number | null 
   return Math.max(1, Math.min(maxTicks, requestedTicks)) / scale;
 }
 
+function clampInnerOffset(
+  value: number,
+  outerOffset: number,
+  limit: BarrierLimit
+): number | null {
+  const digits = Math.max(0, Math.min(10, limit.precision));
+  const scale = 10 ** digits;
+  const maxLimitTicks = Math.round(limit.maxOffset * scale) - 1;
+  const maxInsideTicks = Math.ceil(outerOffset * scale - 1e-9) - 1;
+  const requestedTicks = Math.floor(value * scale + 1e-9);
+  const ticks = Math.min(maxLimitTicks, maxInsideTicks, requestedTicks);
+  return ticks < 1 ? null : ticks / scale;
+}
+
 function getChannel(
   price: number,
   expectedRange2m: number,
@@ -288,16 +302,8 @@ function getChannel(
   if (!hedgeEnabled) return { outer, inner: null };
   if (!upOrDownContract) return null;
 
-  const clampInsideOuter = (outerOffset: number, limit: BarrierLimit): number | null => {
-    const digits = Math.max(0, Math.min(10, limit.precision));
-    const scale = 10 ** digits;
-    const maxLimitTicks = Math.round(limit.maxOffset * scale) - 1;
-    const maxInsideTicks = Math.ceil(outerOffset * scale - 1e-9) - 1;
-    const ticks = Math.min(maxLimitTicks, maxInsideTicks, Math.floor(outerOffset * 0.42 * scale + 1e-9));
-    return ticks < 1 ? null : ticks / scale;
-  };
-  const innerHighOffset = clampInsideOuter(highOffset, upOrDownContract.highBarrier);
-  const innerLowOffset = clampInsideOuter(lowOffset, upOrDownContract.lowBarrier);
+  const innerHighOffset = clampInnerOffset(highOffset * 0.75, highOffset, upOrDownContract.highBarrier);
+  const innerLowOffset = clampInnerOffset(lowOffset * 0.75, lowOffset, upOrDownContract.lowBarrier);
   if (innerHighOffset === null || innerLowOffset === null) return null;
 
   const innerHigh = formatBarrier(price + innerHighOffset, precision);
@@ -316,8 +322,47 @@ function getChannel(
   };
 }
 
+function widenInnerChannel(
+  price: number,
+  outer: Channel,
+  inner: Channel,
+  rules: BarrierContract,
+  precision: number
+): Channel | null {
+  const highOffset = clampInnerOffset(
+    Math.min(inner.highOffset * 1.22, outer.highOffset * 0.92),
+    outer.highOffset,
+    rules.highBarrier
+  );
+  const lowOffset = clampInnerOffset(
+    Math.min(inner.lowOffset * 1.22, outer.lowOffset * 0.92),
+    outer.lowOffset,
+    rules.lowBarrier
+  );
+  if (highOffset === null || lowOffset === null) return null;
+
+  const high = formatBarrier(price + highOffset, precision);
+  const low = formatBarrier(price - lowOffset, precision);
+  if (low >= price || high <= price || low <= outer.low || high >= outer.high) return null;
+  return {
+    low,
+    high,
+    relativeLow: `-${lowOffset.toFixed(rules.lowBarrier.precision)}`,
+    relativeHigh: `+${highOffset.toFixed(rules.highBarrier.precision)}`,
+    lowOffset,
+    highOffset,
+  };
+}
+
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'The Stays Between request failed.';
+}
+
+function isNoReturnError(error: unknown): boolean {
+  if (error instanceof Error) return error.message.toLowerCase().includes('no return');
+  if (!isRecord(error)) return false;
+  const detail = isRecord(error.error) ? error.error : error;
+  return typeof detail.message === 'string' && detail.message.toLowerCase().includes('no return');
 }
 
 export function useStaysBetweenBot({
@@ -585,6 +630,7 @@ export function useStaysBetweenBot({
     const legs = new Map<TradeLeg['kind'], TradeLeg>();
     let settled = false;
     let acquisitionComplete = false;
+    let upOrDownSkipped = false;
 
     const cleanup = () => {
       if (watchdog) clearTimeout(watchdog);
@@ -677,7 +723,7 @@ export function useStaysBetweenBot({
 
     const refreshLiveStatus = (remainingSeconds: number) => {
       const liveNetParts: number[] = [];
-      let liveNetAvailable = legs.size === legSpecs.length;
+      let liveNetAvailable = legs.size > 0;
       for (const leg of legs.values()) {
         if (leg.settled) {
           if (leg.profit === undefined) liveNetAvailable = false;
@@ -696,12 +742,14 @@ export function useStaysBetweenBot({
         : `${liveNet >= 0 ? '+' : '-'}$${Math.abs(liveNet).toFixed(2)}`;
       const range = channels.outer;
       const inner = channels.inner;
-      const channelLabel = hedgeEnabled && inner
+      const hasUpOrDownLeg = legs.has('UPORDOWN');
+      const channelLabel = hedgeEnabled && hasUpOrDownLeg && inner
         ? `RANGE [-${formatOffset(range.lowOffset)}, +${formatOffset(range.highOffset)}] + ` +
           `UPORDOWN [-${formatOffset(inner.lowOffset)}, +${formatOffset(inner.highOffset)}]`
         : `RANGE [-${formatOffset(range.lowOffset)}, +${formatOffset(range.highOffset)}]`;
       setStatus(
-        `${hedgeEnabled ? 'Open Hedge' : 'Open RANGE'} (${remainingSeconds}s) • ${channelLabel} • Live Net: ${netLabel}`
+        `${hasUpOrDownLeg ? 'Open Hedge' : 'Open RANGE'} (${remainingSeconds}s) • ${channelLabel} • Live Net: ${netLabel}` +
+        `${upOrDownSkipped ? ' • UPORDOWN skipped (no return)' : ''}`
       );
     };
 
@@ -778,7 +826,7 @@ export function useStaysBetweenBot({
             cleanupSettlementRef.current = null;
             return;
           }
-          const proposalResponse = await ws.send<ProposalResponse>({
+          const requestProposal = (channel: Channel) => ws.send<ProposalResponse>({
             proposal: 1,
             amount: legSpec.stake,
             basis: 'stake',
@@ -786,10 +834,56 @@ export function useStaysBetweenBot({
             currency: 'USD',
             duration: legSpec.rules.duration,
             duration_unit: legSpec.rules.durationUnit,
-            barrier: legSpec.channel.relativeHigh,
-            barrier2: legSpec.channel.relativeLow,
+            barrier: channel.relativeHigh,
+            barrier2: channel.relativeLow,
             underlying_symbol: activeSymbol.underlying_symbol,
           });
+          let proposalResponse: ProposalResponse;
+          if (legSpec.kind === 'UPORDOWN') {
+            let initialResponse: ProposalResponse | undefined;
+            let initialNoReturn = false;
+            try {
+              initialResponse = await requestProposal(legSpec.channel);
+            } catch (proposalError) {
+              if (!isNoReturnError(proposalError)) throw proposalError;
+              initialNoReturn = true;
+            }
+
+            const initialPayout = finiteNumber(initialResponse?.proposal?.payout);
+            const shouldRetry = initialNoReturn ||
+              (initialPayout !== undefined && initialPayout <= legSpec.stake * 1.05);
+            if (shouldRetry) {
+              const widenedChannel = channels.inner && contractRules.upOrDown
+                ? widenInnerChannel(price, channels.outer, legSpec.channel, contractRules.upOrDown, precision)
+                : null;
+              if (!widenedChannel) {
+                upOrDownSkipped = true;
+                setStatus('UPORDOWN offers no return within the safe barrier limits; managing RANGE.');
+                continue;
+              }
+
+              try {
+                proposalResponse = await requestProposal(widenedChannel);
+              } catch (proposalError) {
+                if (!isNoReturnError(proposalError)) throw proposalError;
+                upOrDownSkipped = true;
+                setStatus('UPORDOWN offers no return after widening; managing RANGE.');
+                continue;
+              }
+              const widenedPayout = finiteNumber(proposalResponse.proposal?.payout);
+              if (widenedPayout !== undefined && widenedPayout <= legSpec.stake * 1.05) {
+                upOrDownSkipped = true;
+                setStatus('UPORDOWN offers no return after widening; managing RANGE.');
+                continue;
+              }
+            } else if (initialResponse) {
+              proposalResponse = initialResponse;
+            } else {
+              throw new Error('Deriv returned an empty UPORDOWN proposal.');
+            }
+          } else {
+            proposalResponse = await requestProposal(legSpec.channel);
+          }
           if (!proposalResponse.proposal?.id) {
             throw new Error(`Deriv returned an empty ${legSpec.kind} proposal.`);
           }
@@ -813,6 +907,8 @@ export function useStaysBetweenBot({
             contractId,
             expiresAt: Date.now() + 120_000,
             settled: false,
+            buyPrice: legSpec.stake,
+            bidPrice: legSpec.stake,
             canSell: false,
             sellRequested: false,
           };
