@@ -7,6 +7,7 @@
  * editor (/edit) so the editor preview is fully live.
  */
 
+import { useEffect, useRef } from 'react';
 import { useSmartChartsApi } from '@/hooks/use-smartcharts-api';
 import { useSmartChartChartData } from '@/hooks/use-smartchart-chart-data';
 import { useRiseFallTrading } from '../hooks/use-rise-fall-trading';
@@ -38,6 +39,13 @@ export function LiveRiseFall({
   appName?: string;
   showAppName?: boolean;
 }) {
+  const initialUrlSymbol = useRef<string | null | undefined>(undefined);
+  if (initialUrlSymbol.current === undefined) {
+    initialUrlSymbol.current = typeof window === 'undefined'
+      ? null
+      : new URLSearchParams(window.location.search).get('symbol');
+  }
+
   const providerLogo = useLogoSrc();
   const logoSrc = logoSrcOverride ?? providerLogo;
   const { ws, isConnected, isExhausted, auth } = useDerivWSContext();
@@ -50,6 +58,14 @@ export function LiveRiseFall({
     isAuthenticated: !!auth.wsUrl,
     onAuthWSFailed: logout,
   });
+
+  useEffect(() => {
+    if (initialUrlSymbol.current !== null ||
+        trading.activeSymbol?.underlying_symbol !== '1HZ100V' ||
+        !trading.symbols.some((symbol) => symbol.underlying_symbol === 'R_100')) return;
+    trading.selectSymbol('R_100');
+  }, [trading.activeSymbol, trading.selectSymbol, trading.symbols]);
+
   const bot = useStaysBetweenBot({
     ws: trading.ws,
     isConnected: trading.isConnected,

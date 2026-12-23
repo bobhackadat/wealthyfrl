@@ -13,18 +13,16 @@ export interface StaysBetweenStats {
   netProfit: number;
 }
 
-interface BarrierRule {
-  min: number;
-  max: number;
-  defaultValue?: number;
-  precision?: number;
+interface BarrierLimit {
+  maxOffset: number;
+  precision: number;
 }
 
 interface RangeContract {
   duration: number;
   durationUnit: 's' | 'm';
-  barrier: BarrierRule;
-  barrier2: BarrierRule;
+  highBarrier: BarrierLimit;
+  lowBarrier: BarrierLimit;
 }
 
 interface StaysBetweenBotParams {
@@ -113,24 +111,14 @@ function finiteNumber(value: unknown): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function parseBarrierRule(value: unknown, fallback: unknown): BarrierRule | null {
-  const toRecord = (raw: unknown): Record<string, unknown> | null => {
-    if (isRecord(raw)) return raw;
-    if (Array.isArray(raw) && raw.length >= 2) {
-      return { min: raw[0], max: raw[1] };
-    }
-    return null;
-  };
-  const source = toRecord(value) ?? toRecord(fallback);
-  if (!source) return null;
+function parseBarrierLimit(value: unknown, sign: '+' | '-'): BarrierLimit | null {
+  if (typeof value !== 'string') return null;
+  const match = value.trim().match(/^([+-])(\d+(?:\.\d+)?)$/);
+  if (!match || match[1] !== sign) return null;
 
-  const min = finiteNumber(source.min ?? source.minimum ?? source.lower ?? source.min_value);
-  const max = finiteNumber(source.max ?? source.maximum ?? source.upper ?? source.max_value);
-  if (min === undefined || max === undefined || min >= max) return null;
-
-  const defaultValue = finiteNumber(source.default ?? source.default_value ?? source.value);
-  const precision = finiteNumber(source.precision ?? source.digits ?? source.decimal_places);
-  return { min, max, defaultValue, precision };
+  const maxOffset = Number(match[2]);
+  if (!Number.isFinite(maxOffset) || maxOffset <= 0) return null;
+  return { maxOffset, precision: decimalPlaces(maxOffset) };
 }
 
 function parseDuration(value: unknown): { seconds: number; duration: number; unit: 's' | 'm' } | null {
@@ -152,15 +140,15 @@ function parseRangeContract(value: unknown): RangeContract | null {
   const minimum = parseDuration(value.min_contract_duration);
   if (!minimum || minimum.seconds !== 120) return null;
 
-  const barrier = parseBarrierRule(value.barrier, value.barrier_range);
-  const barrier2 = parseBarrierRule(value.barrier2, value.barrier2_range);
-  if (!barrier || !barrier2) return null;
+  const highBarrier = parseBarrierLimit(value.high_barrier, '+');
+  const lowBarrier = parseBarrierLimit(value.low_barrier, '-');
+  if (!highBarrier || !lowBarrier) return null;
 
   return {
     duration: minimum.duration,
     durationUnit: minimum.unit,
-    barrier,
-    barrier2,
+    highBarrier,
+    lowBarrier,
   };
 }
 
@@ -170,13 +158,27 @@ function fetchRangeContract(ws: DerivWS, symbol: string): Promise<RangeContract>
 
   const request = ws.send<ContractMetadataResponse>({ contracts_for: symbol })
     .then((response) => {
-      const contract = response.contracts_for?.available
-        ?.map(parseRangeContract)
-        .find((item): item is RangeContract => item !== null);
-      if (!contract) {
-        throw new Error(`No advertised 2-minute RANGE barriers are available for ${symbol}.`);
+      const ranges = response.contracts_for?.available
+        ?.filter((item) => isRecord(item) && item.contract_type === 'RANGE') ?? [];
+      if (ranges.length === 0) {
+        throw new Error(
+          `Symbol ${symbol} does not offer Stays Between (RANGE) on Deriv — switch the top-left symbol to Volatility 100 Index (R_100), R_75, R_50, R_25, or R_10.`
+        );
       }
-      return contract;
+
+      const twoMinuteRange = ranges
+        .map(parseRangeContract)
+        .find((item): item is RangeContract => item !== null);
+      if (!twoMinuteRange) {
+        const hasTwoMinuteRange = ranges.some((item) =>
+          isRecord(item) && parseDuration(item.min_contract_duration)?.seconds === 120
+        );
+        if (!hasTwoMinuteRange) {
+          throw new Error(`Symbol ${symbol} offers Stays Between (RANGE), but not at the required 2-minute duration on Deriv.`);
+        }
+        throw new Error(`Deriv did not advertise usable relative RANGE barriers for ${symbol}.`);
+      }
+      return twoMinuteRange;
     })
     .catch((error: unknown) => {
       CONTRACT_CACHE.delete(symbol);
@@ -197,13 +199,13 @@ function formatBarrier(value: number, precision: number): number {
   return Number(value.toFixed(digits));
 }
 
-function clampInside(value: number, rule: BarrierRule, precision: number): number | null {
-  const digits = Math.max(0, Math.min(10, Math.floor(rule.precision ?? precision)));
-  const increment = 10 ** -digits;
-  const min = rule.min + increment;
-  const max = rule.max - increment;
-  if (min > max) return null;
-  return formatBarrier(Math.max(min, Math.min(max, value)), digits);
+function clampRelativeOffset(value: number, limit: BarrierLimit): number | null {
+  const digits = Math.max(0, Math.min(10, limit.precision));
+  const scale = 10 ** digits;
+  const maxTicks = Math.round(limit.maxOffset * scale) - 1;
+  if (maxTicks < 1) return null;
+  const requestedTicks = Math.floor(value * scale + 1e-9);
+  return Math.max(1, Math.min(maxTicks, requestedTicks)) / scale;
 }
 
 function getChannel(
@@ -212,13 +214,21 @@ function getChannel(
   mode: ChannelWidthMode,
   contract: RangeContract,
   precision: number
-): { low: number; high: number } | null {
+): { low: number; high: number; relativeLow: string; relativeHigh: string } | null {
   if (!Number.isFinite(price) || expectedRange2m <= 0) return null;
-  const offset = expectedRange2m * (mode === 'wide' ? 1.35 : 0.95);
-  const high = clampInside(price + offset, contract.barrier, precision);
-  const low = clampInside(price - offset, contract.barrier2, precision);
-  if (high === null || low === null || low >= price || high <= price || low >= high) return null;
-  return { low, high };
+  const requestedOffset = expectedRange2m * (mode === 'wide' ? 1.65 : 2.0);
+  const highOffset = clampRelativeOffset(requestedOffset, contract.highBarrier);
+  const lowOffset = clampRelativeOffset(requestedOffset, contract.lowBarrier);
+  if (highOffset === null || lowOffset === null) return null;
+  const high = formatBarrier(price + highOffset, precision);
+  const low = formatBarrier(price - lowOffset, precision);
+  if (low >= price || high <= price || low >= high) return null;
+  return {
+    low,
+    high,
+    relativeLow: `-${lowOffset.toFixed(contract.lowBarrier.precision)}`,
+    relativeHigh: `+${highOffset.toFixed(contract.highBarrier.precision)}`,
+  };
 }
 
 function getErrorMessage(error: unknown): string {
@@ -536,8 +546,8 @@ export function useStaysBetweenBot({
           currency: 'USD',
           duration: contract!.duration,
           duration_unit: contract!.durationUnit,
-          barrier: channel.high,
-          barrier2: channel.low,
+          barrier: channel.relativeHigh,
+          barrier2: channel.relativeLow,
           underlying_symbol: activeSymbol.underlying_symbol,
         });
         if (!mountedRef.current || !isActiveRef.current) {
