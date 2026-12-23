@@ -85,7 +85,7 @@ function StaysBetweenPanel({ bot }: { bot: BotState }) {
     ? `${Math.floor(bot.openContract.remainingSeconds / 60)}:${String(bot.openContract.remainingSeconds % 60).padStart(2, '0')}`
     : null;
   const statusLine = countdown
-    ? `RANGE open • settles in ${countdown}`
+    ? `${bot.hedgeEnabled ? 'Hedge' : 'RANGE'} open • settles in ${countdown}`
     : `Compression ${bot.signal.compressionPct}% • Channel [${formatBarrier(bot.lowBarrier)}, ${formatBarrier(bot.highBarrier)}]`;
 
   return (
@@ -100,7 +100,7 @@ function StaysBetweenPanel({ bot }: { bot: BotState }) {
         </span>
       </header>
 
-      <div className="mt-4 grid grid-cols-2 gap-1 rounded-full border border-white/10 bg-white/5 p-1">
+      <div className="mt-4 grid grid-cols-3 gap-1 rounded-full border border-white/10 bg-white/5 p-1">
         {([
           ['wide', 'Wide ~1.65x'],
           ['medium', 'Medium ~2.0x'],
@@ -119,11 +119,24 @@ function StaysBetweenPanel({ bot }: { bot: BotState }) {
             {label}
           </button>
         ))}
+        <button
+          type="button"
+          aria-pressed={bot.hedgeEnabled}
+          onClick={() => bot.setHedgeEnabled(!bot.hedgeEnabled)}
+          disabled={bot.isActive || bot.isBuying || !!bot.openContract}
+          className={`rounded-full px-2 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+            bot.hedgeEnabled
+              ? 'bg-fuchsia-500 text-white shadow-md shadow-fuchsia-950/40'
+              : 'text-slate-300 hover:bg-white/10'
+          }`}
+        >
+          Hedge: {bot.hedgeEnabled ? 'ON' : 'OFF'}
+        </button>
       </div>
 
       <div className="mt-4 grid grid-cols-3 gap-2">
         {([
-          ['Stake', bot.stake, bot.setStake, '0.35', '0.01'],
+          ['Stake', bot.stake, bot.setStake, bot.hedgeEnabled ? '0.70' : '0.35', '0.01'],
           ['Take Profit', bot.takeProfit, bot.setTakeProfit, '10', '0.01'],
           ['Stop Loss', bot.stopLoss, bot.setStopLoss, '10', '0.01'],
         ] as const).map(([label, value, setter, min, step]) => (
@@ -143,7 +156,10 @@ function StaysBetweenPanel({ bot }: { bot: BotState }) {
       </div>
 
       <div className="mt-3 rounded-xl border border-fuchsia-400/20 bg-fuchsia-500/10 px-3 py-2 text-center text-xs font-medium text-fuchsia-100">
-        RANGE • 2m • Channel [{formatBarrier(bot.lowBarrier)}, {formatBarrier(bot.highBarrier)}] • Compression {bot.signal.compressionPct}%
+        {bot.hedgeEnabled
+          ? `RANGE [${formatBarrier(bot.lowBarrier)}, ${formatBarrier(bot.highBarrier)}] + UPORDOWN [${formatBarrier(bot.innerLowBarrier)}, ${formatBarrier(bot.innerHighBarrier)}]`
+          : `RANGE [${formatBarrier(bot.lowBarrier)}, ${formatBarrier(bot.highBarrier)}]`}
+        {' • 2m • Compression '}{bot.signal.compressionPct}%
       </div>
 
       <p className="mt-3 min-h-5 text-center text-xs text-slate-300" aria-live="polite">

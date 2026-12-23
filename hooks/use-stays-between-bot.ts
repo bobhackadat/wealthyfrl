@@ -18,11 +18,26 @@ interface BarrierLimit {
   precision: number;
 }
 
-interface RangeContract {
+interface BarrierContract {
+  type: 'RANGE' | 'UPORDOWN';
   duration: number;
   durationUnit: 's' | 'm';
   highBarrier: BarrierLimit;
   lowBarrier: BarrierLimit;
+}
+
+interface Channel {
+  low: number;
+  high: number;
+  relativeLow: string;
+  relativeHigh: string;
+  lowOffset: number;
+  highOffset: number;
+}
+
+interface ContractRules {
+  range: BarrierContract;
+  upOrDown: BarrierContract | null;
 }
 
 interface StaysBetweenBotParams {
@@ -38,9 +53,25 @@ interface OpenContract {
   remainingSeconds: number;
 }
 
+interface TradeLeg {
+  kind: 'RANGE' | 'UPORDOWN';
+  stake: number;
+  contractId: number;
+  expiresAt: number;
+  settled: boolean;
+  profit?: number;
+  payout?: number;
+  bidPrice?: number;
+  buyPrice?: number;
+  canSell: boolean;
+  sellRequested: boolean;
+}
+
 interface StaysBetweenBot {
   channelWidthMode: ChannelWidthMode;
   setChannelWidthMode: (mode: ChannelWidthMode) => void;
+  hedgeEnabled: boolean;
+  setHedgeEnabled: (enabled: boolean) => void;
   stake: string;
   setStake: (stake: string) => void;
   takeProfit: string;
@@ -55,6 +86,8 @@ interface StaysBetweenBot {
   signal: StaysBetweenSignal;
   lowBarrier: number | null;
   highBarrier: number | null;
+  innerLowBarrier: number | null;
+  innerHighBarrier: number | null;
   openContract: OpenContract | null;
   stats: StaysBetweenStats;
   resetStats: () => void;
@@ -96,6 +129,7 @@ interface OpenContractResponse {
 }
 
 const MIN_STAKE = 0.35;
+const MIN_HEDGE_STAKE = 0.70;
 const INITIAL_SIGNAL: StaysBetweenSignal = {
   atr10: 0,
   baselineAtr100: 0,
@@ -105,7 +139,7 @@ const INITIAL_SIGNAL: StaysBetweenSignal = {
   eligible: false,
   ready: false,
 };
-const CONTRACT_CACHE = new Map<string, Promise<RangeContract>>();
+const CONTRACT_CACHE = new Map<string, Promise<ContractRules>>();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -128,7 +162,10 @@ function parseBarrierLimit(value: unknown, sign: '+' | '-'): BarrierLimit | null
 
   const maxOffset = Number(match[2]);
   if (!Number.isFinite(maxOffset) || maxOffset <= 0) return null;
-  return { maxOffset, precision: decimalPlaces(maxOffset) };
+  const precision = match[2].includes('.')
+    ? match[2].length - match[2].indexOf('.') - 1
+    : 0;
+  return { maxOffset, precision };
 }
 
 function parseDuration(value: unknown): { seconds: number; duration: number; unit: 's' | 'm' } | null {
@@ -145,8 +182,8 @@ function parseDuration(value: unknown): { seconds: number; duration: number; uni
   };
 }
 
-function parseRangeContract(value: unknown): RangeContract | null {
-  if (!isRecord(value) || value.contract_type !== 'RANGE') return null;
+function parseBarrierContract(value: unknown): BarrierContract | null {
+  if (!isRecord(value) || (value.contract_type !== 'RANGE' && value.contract_type !== 'UPORDOWN')) return null;
   const minimum = parseDuration(value.min_contract_duration);
   if (!minimum || minimum.seconds !== 120) return null;
 
@@ -155,6 +192,7 @@ function parseRangeContract(value: unknown): RangeContract | null {
   if (!highBarrier || !lowBarrier) return null;
 
   return {
+    type: value.contract_type,
     duration: minimum.duration,
     durationUnit: minimum.unit,
     highBarrier,
@@ -162,14 +200,14 @@ function parseRangeContract(value: unknown): RangeContract | null {
   };
 }
 
-function fetchRangeContract(ws: DerivWS, symbol: string): Promise<RangeContract> {
+function fetchContractRules(ws: DerivWS, symbol: string): Promise<ContractRules> {
   const cached = CONTRACT_CACHE.get(symbol);
   if (cached) return cached;
 
   const request = ws.send<ContractMetadataResponse>({ contracts_for: symbol })
     .then((response) => {
-      const ranges = response.contracts_for?.available
-        ?.filter((item) => isRecord(item) && item.contract_type === 'RANGE') ?? [];
+      const available = response.contracts_for?.available ?? [];
+      const ranges = available.filter((item) => isRecord(item) && item.contract_type === 'RANGE');
       if (ranges.length === 0) {
         throw new Error(
           `Symbol ${symbol} does not offer Stays Between (RANGE) on Deriv — switch the top-left symbol to Volatility 100 Index (R_100), R_75, R_50, R_25, or R_10.`
@@ -177,8 +215,8 @@ function fetchRangeContract(ws: DerivWS, symbol: string): Promise<RangeContract>
       }
 
       const twoMinuteRange = ranges
-        .map(parseRangeContract)
-        .find((item): item is RangeContract => item !== null);
+        .map(parseBarrierContract)
+        .find((item): item is BarrierContract => item !== null);
       if (!twoMinuteRange) {
         const hasTwoMinuteRange = ranges.some((item) =>
           isRecord(item) && parseDuration(item.min_contract_duration)?.seconds === 120
@@ -188,7 +226,11 @@ function fetchRangeContract(ws: DerivWS, symbol: string): Promise<RangeContract>
         }
         throw new Error(`Deriv did not advertise usable relative RANGE barriers for ${symbol}.`);
       }
-      return twoMinuteRange;
+      const upOrDowns = available.filter((item) => isRecord(item) && item.contract_type === 'UPORDOWN');
+      const twoMinuteUpOrDown = upOrDowns
+        .map(parseBarrierContract)
+        .find((item): item is BarrierContract => item !== null) ?? null;
+      return { range: twoMinuteRange, upOrDown: twoMinuteUpOrDown };
     })
     .catch((error: unknown) => {
       CONTRACT_CACHE.delete(symbol);
@@ -222,22 +264,55 @@ function getChannel(
   price: number,
   expectedRange2m: number,
   mode: ChannelWidthMode,
-  contract: RangeContract,
+  rangeContract: BarrierContract,
+  upOrDownContract: BarrierContract | null,
+  hedgeEnabled: boolean,
   precision: number
-): { low: number; high: number; relativeLow: string; relativeHigh: string } | null {
+): { outer: Channel; inner: Channel | null } | null {
   if (!Number.isFinite(price) || expectedRange2m <= 0) return null;
   const requestedOffset = expectedRange2m * (mode === 'wide' ? 1.65 : 2.0);
-  const highOffset = clampRelativeOffset(requestedOffset, contract.highBarrier);
-  const lowOffset = clampRelativeOffset(requestedOffset, contract.lowBarrier);
+  const highOffset = clampRelativeOffset(requestedOffset, rangeContract.highBarrier);
+  const lowOffset = clampRelativeOffset(requestedOffset, rangeContract.lowBarrier);
   if (highOffset === null || lowOffset === null) return null;
   const high = formatBarrier(price + highOffset, precision);
   const low = formatBarrier(price - lowOffset, precision);
   if (low >= price || high <= price || low >= high) return null;
-  return {
+  const outer: Channel = {
     low,
     high,
-    relativeLow: `-${lowOffset.toFixed(contract.lowBarrier.precision)}`,
-    relativeHigh: `+${highOffset.toFixed(contract.highBarrier.precision)}`,
+    relativeLow: `-${lowOffset.toFixed(rangeContract.lowBarrier.precision)}`,
+    relativeHigh: `+${highOffset.toFixed(rangeContract.highBarrier.precision)}`,
+    lowOffset,
+    highOffset,
+  };
+  if (!hedgeEnabled) return { outer, inner: null };
+  if (!upOrDownContract) return null;
+
+  const clampInsideOuter = (outerOffset: number, limit: BarrierLimit): number | null => {
+    const digits = Math.max(0, Math.min(10, limit.precision));
+    const scale = 10 ** digits;
+    const maxLimitTicks = Math.round(limit.maxOffset * scale) - 1;
+    const maxInsideTicks = Math.ceil(outerOffset * scale - 1e-9) - 1;
+    const ticks = Math.min(maxLimitTicks, maxInsideTicks, Math.floor(outerOffset * 0.42 * scale + 1e-9));
+    return ticks < 1 ? null : ticks / scale;
+  };
+  const innerHighOffset = clampInsideOuter(highOffset, upOrDownContract.highBarrier);
+  const innerLowOffset = clampInsideOuter(lowOffset, upOrDownContract.lowBarrier);
+  if (innerHighOffset === null || innerLowOffset === null) return null;
+
+  const innerHigh = formatBarrier(price + innerHighOffset, precision);
+  const innerLow = formatBarrier(price - innerLowOffset, precision);
+  if (innerLow >= price || innerHigh <= price || innerLow <= low || innerHigh >= high) return null;
+  return {
+    outer,
+    inner: {
+      low: innerLow,
+      high: innerHigh,
+      relativeLow: `-${innerLowOffset.toFixed(upOrDownContract.lowBarrier.precision)}`,
+      relativeHigh: `+${innerHighOffset.toFixed(upOrDownContract.highBarrier.precision)}`,
+      lowOffset: innerLowOffset,
+      highOffset: innerHighOffset,
+    },
   };
 }
 
@@ -252,7 +327,8 @@ export function useStaysBetweenBot({
   activeSymbol,
 }: StaysBetweenBotParams): StaysBetweenBot {
   const [channelWidthMode, setChannelWidthMode] = useState<ChannelWidthMode>('wide');
-  const [stake, setStake] = useState('1.00');
+  const [hedgeEnabled, setHedgeEnabledState] = useState(true);
+  const [stake, setStake] = useState('2.00');
   const [takeProfit, setTakeProfit] = useState('10');
   const [stopLoss, setStopLoss] = useState('10');
   const [isActive, setIsActive] = useState(false);
@@ -260,7 +336,7 @@ export function useStaysBetweenBot({
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState('Train the signal, then start ATM.');
   const [signal, setSignal] = useState(INITIAL_SIGNAL);
-  const [contract, setContract] = useState<RangeContract | null>(null);
+  const [contractRules, setContractRules] = useState<ContractRules | null>(null);
   const [price, setPrice] = useState<number | null>(null);
   const [precision, setPrecision] = useState(2);
   const [openContract, setOpenContract] = useState<OpenContract | null>(null);
@@ -276,7 +352,6 @@ export function useStaysBetweenBot({
   const latestQuoteRef = useRef<number | null>(null);
   const isActiveRef = useRef(false);
   const tradeInProgressRef = useRef(false);
-  const sellInFlightRef = useRef(false);
   const lastSettlementRef = useRef(0);
   const openContractRef = useRef<OpenContract | null>(null);
   const cleanupSettlementRef = useRef<(() => void) | null>(null);
@@ -310,11 +385,11 @@ export function useStaysBetweenBot({
     latestEpochRef.current = 0;
     latestQuoteRef.current = null;
     setSignal(INITIAL_SIGNAL);
-    setContract(null);
+    setContractRules(null);
     setPrice(null);
     setPrecision(Math.max(0, activeSymbol.pip_size >= 1 ? 0 : decimalPlaces(activeSymbol.pip_size)));
     setError(null);
-    setStatus('Loading RANGE rules and training the signal…');
+    setStatus('Loading RANGE and UPORDOWN rules and training the signal…');
 
     const updateSignal = (tick: Tick) => {
       if (tick.symbol !== symbol || !Number.isFinite(tick.quote) ||
@@ -340,8 +415,8 @@ export function useStaysBetweenBot({
         end: 'latest',
         style: 'ticks',
       }),
-      fetchRangeContract(ws, symbol),
-    ]).then(([history, rangeContract]) => {
+      fetchContractRules(ws, symbol),
+    ]).then(([history, rules]) => {
       if (disposed) return;
       let trainedSignal = INITIAL_SIGNAL;
       for (const historicalPrice of history.history?.prices ?? []) {
@@ -356,8 +431,10 @@ export function useStaysBetweenBot({
         latestQuoteRef.current = lastHistoricalPrice;
         setPrice(lastHistoricalPrice);
       }
-      setContract(rangeContract);
-      setStatus('Signal trained. ATM is ready.');
+      setContractRules(rules);
+      setStatus(rules.upOrDown
+        ? 'Signal trained. ATM is ready.'
+        : 'Signal trained. Two-minute UPORDOWN is unavailable; turn Hedge OFF to run RANGE only.');
       readyRef.current = true;
       queuedTicks.sort((left, right) => left.epoch - right.epoch).forEach(updateSignal);
     }).catch((loadError: unknown) => {
@@ -410,11 +487,35 @@ export function useStaysBetweenBot({
     return () => clearInterval(interval);
   }, [openContract?.contractId]);
 
-  const channel = contract && price !== null
-    ? getChannel(price, signal.expectedRange2m, channelWidthMode, contract, precision)
+  const channels = contractRules && price !== null
+    ? getChannel(
+      price,
+      signal.expectedRange2m,
+      channelWidthMode,
+      contractRules.range,
+      contractRules.upOrDown,
+      hedgeEnabled,
+      precision
+    )
     : null;
   const isReady = !!ws && isConnected && isAuthenticated && !!activeSymbol &&
-    readyRef.current && signal.ready && !!contract && !!channel;
+    readyRef.current && signal.ready && !!contractRules && !!channels;
+
+  const setHedgeEnabled = useCallback((enabled: boolean) => {
+    setHedgeEnabledState((current) => {
+      if (current === enabled) return current;
+      setStake((currentStake) => {
+        const previousDefault = current ? '2.00' : '1.00';
+        const nextMinimum = enabled ? MIN_HEDGE_STAKE : MIN_STAKE;
+        const parsed = Number(currentStake);
+        if (currentStake === previousDefault || !Number.isFinite(parsed) || parsed < nextMinimum) {
+          return enabled ? '2.00' : '1.00';
+        }
+        return currentStake;
+      });
+      return enabled;
+    });
+  }, []);
 
   const toggleActive = useCallback(() => {
     setIsActive((previous) => {
@@ -432,43 +533,6 @@ export function useStaysBetweenBot({
     });
   }, []);
 
-  const finishTrade = useCallback((
-    poc: NonNullable<OpenContractResponse['proposal_open_contract']>,
-    earlySaleRequested: boolean
-  ) => {
-    const settled = poc.status === 'won' || poc.status === 'lost' ||
-      !!poc.is_expired || !!poc.is_sold;
-    if (!settled) return false;
-
-    const realizedProfit = finiteNumber(poc.profit);
-    if (realizedProfit === undefined) {
-      setError('The settled contract did not include a realized profit value.');
-      setStatus('Settlement data was incomplete; ATM stopped.');
-      setIsActive(false);
-      isActiveRef.current = false;
-    } else {
-      const payout = poc.status === 'lost' ? 0 : finiteNumber(poc.payout) ?? 0;
-      setStats((current) => ({
-        totalTrades: current.totalTrades + 1,
-        wins: current.wins + (realizedProfit > 0 ? 1 : 0),
-        losses: current.losses + (realizedProfit < 0 ? 1 : 0),
-        netProfit: current.netProfit + realizedProfit,
-      }));
-      setStatus(earlySaleRequested && realizedProfit > 0
-        ? `Early profit locked: +$${realizedProfit.toFixed(2)} (sold before 2m expiry) — next round in 2.5s.`
-        : `${realizedProfit > 0 ? 'Won' : 'Lost'} — payout ${payout.toFixed(2)} USD, P&L ${realizedProfit >= 0 ? '+' : ''}${realizedProfit.toFixed(2)} USD.`);
-    }
-
-    lastSettlementRef.current = Date.now();
-    setOpenContract(null);
-    openContractRef.current = null;
-    tradeInProgressRef.current = false;
-    sellInFlightRef.current = false;
-    cleanupSettlementRef.current?.();
-    cleanupSettlementRef.current = null;
-    return true;
-  }, []);
-
   useEffect(() => {
     if (!isActive) return;
     const takeProfitValue = Number(takeProfit);
@@ -484,15 +548,16 @@ export function useStaysBetweenBot({
   }, [isActive, takeProfit, stopLoss, stats.netProfit]);
 
   useEffect(() => {
-    if (!isActive || !isReady || !signal.eligible || !channel || price === null ||
-        !ws || !activeSymbol || tradeInProgressRef.current) return;
+    if (!isActive || !isReady || !signal.eligible || !channels || price === null ||
+        !ws || !activeSymbol || !contractRules || tradeInProgressRef.current) return;
     if (Date.now() - lastSettlementRef.current < 2500) return;
 
     const stakeValue = Number(stake);
+    const minStake = hedgeEnabled ? MIN_HEDGE_STAKE : MIN_STAKE;
     const takeProfitValue = Number(takeProfit);
     const stopLossValue = Number(stopLoss);
-    if (!Number.isFinite(stakeValue) || stakeValue < MIN_STAKE) {
-      setError('Stake must be at least $0.35.');
+    if (!Number.isFinite(stakeValue) || stakeValue < minStake) {
+      setError(`Stake must be at least $${minStake.toFixed(2)}.`);
       return;
     }
     if (!Number.isFinite(takeProfitValue) || takeProfitValue <= 0 ||
@@ -500,31 +565,92 @@ export function useStaysBetweenBot({
       setError('Take Profit and Stop Loss must be greater than zero.');
       return;
     }
+    const legStake = hedgeEnabled ? roundStake(stakeValue / 2) : stakeValue;
+    const legSpecs = hedgeEnabled
+      ? [
+        { kind: 'RANGE' as const, stake: legStake, channel: channels.outer, rules: contractRules.range },
+        { kind: 'UPORDOWN' as const, stake: legStake, channel: channels.inner!, rules: contractRules.upOrDown! },
+      ]
+      : [
+        { kind: 'RANGE' as const, stake: legStake, channel: channels.outer, rules: contractRules.range },
+      ];
     tradeInProgressRef.current = true;
-    sellInFlightRef.current = false;
     setIsBuying(true);
     setError(null);
-    setStatus('Calm compression confirmed. Requesting a RANGE proposal…');
+    setStatus(hedgeEnabled
+      ? 'Calm compression confirmed. Requesting RANGE + UPORDOWN proposals…'
+      : 'Calm compression confirmed. Requesting a RANGE proposal…');
     let watchdog: ReturnType<typeof setTimeout> | null = null;
-    let unsubscribe = () => {};
+    const subscriptions: Array<() => void> = [];
+    const legs = new Map<TradeLeg['kind'], TradeLeg>();
     let settled = false;
-    let boughtContractId: number | null = null;
-    let earlySaleRequested = false;
+    let acquisitionComplete = false;
 
     const cleanup = () => {
       if (watchdog) clearTimeout(watchdog);
-      unsubscribe();
+      subscriptions.splice(0).forEach((unsubscribe) => unsubscribe());
     };
     cleanupSettlementRef.current = cleanup;
 
-    const fail = (tradeError: unknown) => {
+    const updateOpenContract = () => {
+      const nextLeg = [...legs.values()]
+        .filter((leg) => !leg.settled)
+        .sort((left, right) => left.expiresAt - right.expiresAt)[0];
+      const nextOpenContract = nextLeg
+        ? {
+          contractId: nextLeg.contractId,
+          expiresAt: nextLeg.expiresAt,
+          remainingSeconds: Math.max(0, Math.ceil((nextLeg.expiresAt - Date.now()) / 1000)),
+        }
+        : null;
+      setOpenContract(nextOpenContract);
+      openContractRef.current = nextOpenContract;
+    };
+
+    const finishRound = () => {
+      if (settled || !acquisitionComplete || legs.size === 0 ||
+          [...legs.values()].some((leg) => !leg.settled)) return;
+      settled = true;
+      const realized = [...legs.values()].map((leg) => leg.profit);
+      if (realized.some((profit) => profit === undefined)) {
+        setError('A settled hedge leg did not include a realized profit value.');
+        setStatus('Settlement data was incomplete; ATM stopped.');
+        setIsActive(false);
+        isActiveRef.current = false;
+      } else {
+        const roundNetProfit = roundStake(realized.reduce<number>(
+          (total, profit) => total + (profit ?? 0),
+          0
+        ));
+        const payout = [...legs.values()].reduce((total, leg) => total + (leg.payout ?? 0), 0);
+        setStats((current) => ({
+          totalTrades: current.totalTrades + 1,
+          wins: current.wins + (roundNetProfit > 0 ? 1 : 0),
+          losses: current.losses + (roundNetProfit <= 0 ? 1 : 0),
+          netProfit: roundStake(current.netProfit + roundNetProfit),
+        }));
+        setStatus(
+          `${roundNetProfit > 0 ? 'Won' : 'Lost'} ${hedgeEnabled ? 'hedge' : 'RANGE'} — payout ${payout.toFixed(2)} USD, ` +
+          `net P&L ${roundNetProfit >= 0 ? '+' : ''}${roundNetProfit.toFixed(2)} USD.`
+        );
+      }
+      lastSettlementRef.current = Date.now();
+      setOpenContract(null);
+      openContractRef.current = null;
+      tradeInProgressRef.current = false;
+      cleanup();
+      cleanupSettlementRef.current = null;
+    };
+
+    const stopAfterFailure = (tradeError: unknown) => {
       if (settled || !mountedRef.current) return;
       setError(getErrorMessage(tradeError));
-      setStatus('Trade could not be completed. ATM stopped.');
       setIsActive(false);
       isActiveRef.current = false;
-      if (boughtContractId !== null) {
-        setStatus('RANGE contract is open, but settlement tracking failed. The safety watchdog remains active.');
+      acquisitionComplete = true;
+      if (legs.size > 0) {
+        setStatus('A hedge leg could not be placed; managing purchased contract(s) to settlement.');
+        finishRound();
         return;
       }
       settled = true;
@@ -536,137 +662,196 @@ export function useStaysBetweenBot({
       console.error('[useStaysBetweenBot] trade failed', tradeError);
     };
 
-    const onSettlement = (response: Record<string, unknown>) => {
-      const poc = (response as unknown as OpenContractResponse).proposal_open_contract;
-      if (!poc) return;
-      if (poc.date_expiry) {
-        const nextOpenContract = {
-          contractId: poc.contract_id ?? openContractRef.current?.contractId ?? 0,
-          expiresAt: poc.date_expiry * 1000,
-          remainingSeconds: Math.max(0, Math.ceil((poc.date_expiry * 1000 - Date.now()) / 1000)),
-        };
-        setOpenContract(nextOpenContract);
-        openContractRef.current = nextOpenContract;
-      }
-      if (
-        !settled &&
-        poc.status === 'open' &&
-        !poc.is_sold &&
-        boughtContractId !== null &&
-        poc.contract_id === boughtContractId
-      ) {
-        const buyPrice = finiteNumber(poc.buy_price) ?? stakeValue;
-        const bidPrice = finiteNumber(poc.bid_price);
-        const liveProfit = bidPrice === undefined ? undefined : roundStake(bidPrice - buyPrice);
-        const canSell = poc.is_valid_to_sell === 1 || poc.is_valid_to_sell === true;
-        const lockTarget = Math.max(0.05, roundStake(stakeValue * 0.08));
-        const remainingSeconds = poc.date_expiry
-          ? Math.max(0, Math.ceil((poc.date_expiry * 1000 - Date.now()) / 1000))
-          : openContractRef.current?.remainingSeconds ?? 0;
-        const liveProfitLabel = liveProfit === undefined
-          ? 'unavailable'
-          : `${liveProfit >= 0 ? '+' : '-'}$${Math.abs(liveProfit).toFixed(2)}`;
-        setStatus(
-          `Open RANGE (${remainingSeconds}s left) • Live P&L: ${liveProfitLabel} / Lock Target: +$${lockTarget.toFixed(2)}`
-        );
-        const profitLock = liveProfit !== undefined && liveProfit >= lockTarget;
-        const currentSpot = finiteNumber(poc.current_spot);
-        const highBarrier = finiteNumber(poc.high_barrier);
-        const lowBarrier = finiteNumber(poc.low_barrier);
-        const barrierWidth = highBarrier !== undefined && lowBarrier !== undefined
-          ? highBarrier - lowBarrier
-          : 0;
-        const barrierDanger = liveProfit !== undefined &&
-          liveProfit >= 0.02 &&
-          currentSpot !== undefined &&
-          highBarrier !== undefined &&
-          lowBarrier !== undefined &&
-          barrierWidth > 0 &&
-          (currentSpot >= highBarrier - barrierWidth * 0.25 ||
-            currentSpot <= lowBarrier + barrierWidth * 0.25);
+    const formatOffset = (offset: number) => offset.toLocaleString(undefined, { maximumFractionDigits: 8 });
+    const placeSell = (leg: TradeLeg) => {
+      if (!leg.canSell || leg.settled || leg.sellRequested) return;
+      leg.sellRequested = true;
+      void ws.send({ sell: leg.contractId, price: 0 }).catch((sellError: unknown) => {
+        if (settled) return;
+        leg.sellRequested = false;
+        setError(getErrorMessage(sellError));
+        setStatus(`Early ${leg.kind} exit failed; continuing to manage the open contract.`);
+        console.error(`[useStaysBetweenBot] early ${leg.kind} sell failed`, sellError);
+      });
+    };
 
-        if (canSell && (profitLock || barrierDanger) && !sellInFlightRef.current) {
-          sellInFlightRef.current = true;
-          earlySaleRequested = true;
-          void ws.send({ sell: boughtContractId, price: 0 }).catch((sellError: unknown) => {
-            if (settled) return;
-            sellInFlightRef.current = false;
-            earlySaleRequested = false;
-            setError(getErrorMessage(sellError));
-            setStatus('Early RANGE exit failed; continuing to manage the open contract.');
-            console.error('[useStaysBetweenBot] early sell failed', sellError);
-          });
+    const refreshLiveStatus = (remainingSeconds: number) => {
+      const liveNetParts: number[] = [];
+      let liveNetAvailable = legs.size === legSpecs.length;
+      for (const leg of legs.values()) {
+        if (leg.settled) {
+          if (leg.profit === undefined) liveNetAvailable = false;
+          else liveNetParts.push(leg.profit);
+        } else if (leg.bidPrice !== undefined && leg.buyPrice !== undefined) {
+          liveNetParts.push(leg.bidPrice - leg.buyPrice);
+        } else {
+          liveNetAvailable = false;
         }
       }
-      if (!settled && finishTrade(poc, earlySaleRequested)) {
-        settled = true;
+      const liveNet = liveNetAvailable
+        ? roundStake(liveNetParts.reduce((total, amount) => total + amount, 0))
+        : null;
+      const netLabel = liveNet === null
+        ? 'unavailable'
+        : `${liveNet >= 0 ? '+' : '-'}$${Math.abs(liveNet).toFixed(2)}`;
+      const range = channels.outer;
+      const inner = channels.inner;
+      const channelLabel = hedgeEnabled && inner
+        ? `RANGE [-${formatOffset(range.lowOffset)}, +${formatOffset(range.highOffset)}] + ` +
+          `UPORDOWN [-${formatOffset(inner.lowOffset)}, +${formatOffset(inner.highOffset)}]`
+        : `RANGE [-${formatOffset(range.lowOffset)}, +${formatOffset(range.highOffset)}]`;
+      setStatus(
+        `${hedgeEnabled ? 'Open Hedge' : 'Open RANGE'} (${remainingSeconds}s) • ${channelLabel} • Live Net: ${netLabel}`
+      );
+    };
+
+    const onSettlement = (
+      kind: 'RANGE' | 'UPORDOWN',
+      response: Record<string, unknown>
+    ) => {
+      const poc = (response as unknown as OpenContractResponse).proposal_open_contract;
+      if (!poc) return;
+      const leg = legs.get(kind);
+      if (!leg || poc.contract_id !== leg.contractId) return;
+      leg.buyPrice = finiteNumber(poc.buy_price) ?? leg.stake;
+      leg.bidPrice = finiteNumber(poc.bid_price) ?? leg.bidPrice;
+      leg.canSell = poc.is_valid_to_sell === 1 || poc.is_valid_to_sell === true;
+      if (poc.date_expiry) leg.expiresAt = poc.date_expiry * 1000;
+
+      const isSettled = poc.status === 'won' || poc.status === 'lost' ||
+        !!poc.is_expired || !!poc.is_sold;
+      if (isSettled && !leg.settled) {
+        leg.settled = true;
+        leg.profit = finiteNumber(poc.profit);
+        leg.payout = finiteNumber(poc.payout);
       }
+      updateOpenContract();
+
+      if (!leg.settled && poc.status === 'open') {
+        const liveProfit = leg.bidPrice === undefined || leg.buyPrice === undefined
+          ? undefined
+          : roundStake(leg.bidPrice - leg.buyPrice);
+        const remainingSeconds = Math.max(0, Math.ceil((leg.expiresAt - Date.now()) / 1000));
+        refreshLiveStatus(remainingSeconds);
+
+        if (kind === 'RANGE') {
+          const lockTarget = Math.max(0.05, roundStake(leg.stake * 0.08));
+          const currentSpot = finiteNumber(poc.current_spot);
+          const highBarrier = finiteNumber(poc.high_barrier);
+          const lowBarrier = finiteNumber(poc.low_barrier);
+          const barrierWidth = highBarrier !== undefined && lowBarrier !== undefined
+            ? highBarrier - lowBarrier
+            : 0;
+          const barrierDanger = liveProfit !== undefined &&
+            liveProfit >= 0.02 &&
+            currentSpot !== undefined &&
+            highBarrier !== undefined &&
+            lowBarrier !== undefined &&
+            barrierWidth > 0 &&
+            (currentSpot >= highBarrier - barrierWidth * 0.25 ||
+              currentSpot <= lowBarrier + barrierWidth * 0.25);
+          if (liveProfit !== undefined && liveProfit >= lockTarget || barrierDanger) placeSell(leg);
+        }
+
+        const combinedNet = [...legs.values()].reduce((total, currentLeg) => {
+          if (currentLeg.settled) return total + (currentLeg.profit ?? 0);
+          if (currentLeg.bidPrice === undefined || currentLeg.buyPrice === undefined) return Number.NaN;
+          return total + currentLeg.bidPrice - currentLeg.buyPrice;
+        }, 0);
+        const combinedLockTarget = roundStake(stakeValue * 0.10);
+        if (Number.isFinite(combinedNet) && roundStake(combinedNet) >= combinedLockTarget) {
+          for (const currentLeg of legs.values()) placeSell(currentLeg);
+        }
+      }
+      finishRound();
     };
 
     void (async () => {
       try {
-        const proposalResponse = await ws.send<ProposalResponse>({
-          proposal: 1,
-          amount: stakeValue,
-          basis: 'stake',
-          contract_type: 'RANGE',
-          currency: 'USD',
-          duration: contract!.duration,
-          duration_unit: contract!.durationUnit,
-          barrier: channel.relativeHigh,
-          barrier2: channel.relativeLow,
-          underlying_symbol: activeSymbol.underlying_symbol,
-        });
-        if (!mountedRef.current || !isActiveRef.current) {
-          tradeInProgressRef.current = false;
-          if (mountedRef.current) setIsBuying(false);
-          return;
+        for (const [index, legSpec] of legSpecs.entries()) {
+          if (index > 0) await new Promise((resolve) => setTimeout(resolve, 100));
+          if (index === 0 && (!mountedRef.current || !isActiveRef.current)) {
+            acquisitionComplete = true;
+            tradeInProgressRef.current = false;
+            if (mountedRef.current) setIsBuying(false);
+            cleanup();
+            cleanupSettlementRef.current = null;
+            return;
+          }
+          const proposalResponse = await ws.send<ProposalResponse>({
+            proposal: 1,
+            amount: legSpec.stake,
+            basis: 'stake',
+            contract_type: legSpec.kind,
+            currency: 'USD',
+            duration: legSpec.rules.duration,
+            duration_unit: legSpec.rules.durationUnit,
+            barrier: legSpec.channel.relativeHigh,
+            barrier2: legSpec.channel.relativeLow,
+            underlying_symbol: activeSymbol.underlying_symbol,
+          });
+          if (!proposalResponse.proposal?.id) {
+            throw new Error(`Deriv returned an empty ${legSpec.kind} proposal.`);
+          }
+          if (index === 0 && (!mountedRef.current || !isActiveRef.current)) {
+            acquisitionComplete = true;
+            tradeInProgressRef.current = false;
+            if (mountedRef.current) setIsBuying(false);
+            cleanup();
+            cleanupSettlementRef.current = null;
+            return;
+          }
+          const buyResponse = await ws.send<BuyResponse>({
+            buy: proposalResponse.proposal.id,
+            price: legSpec.stake,
+          });
+          const contractId = buyResponse.buy?.contract_id;
+          if (!contractId) throw new Error(`Deriv returned an empty ${legSpec.kind} contract ID.`);
+          const leg = {
+            kind: legSpec.kind,
+            stake: legSpec.stake,
+            contractId,
+            expiresAt: Date.now() + 120_000,
+            settled: false,
+            canSell: false,
+            sellRequested: false,
+          };
+          legs.set(legSpec.kind, leg);
+          updateOpenContract();
+          if (!watchdog) {
+            watchdog = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              cleanupSettlementRef.current = null;
+              setError('A hedge contract did not settle within the 150-second safety window.');
+              setStatus('Settlement watchdog reached. ATM stopped.');
+              setIsActive(false);
+              isActiveRef.current = false;
+              setOpenContract(null);
+              openContractRef.current = null;
+              tradeInProgressRef.current = false;
+            }, 150_000);
+          }
+          const subscription = await ws.subscribe({
+            proposal_open_contract: 1,
+            contract_id: contractId,
+            subscribe: 1,
+          }, (response) => onSettlement(legSpec.kind, response));
+          if (settled || !mountedRef.current) {
+            void subscription.unsubscribe();
+            return;
+          }
+          subscriptions.push(subscription.unsubscribe);
+          const nextStep = index < legSpecs.length - 1
+            ? 'Placing the staggered hedge leg…'
+            : 'Managing the 2-minute settlement…';
+          setStatus(`${legSpec.kind} contract open. ${nextStep}`);
         }
-        if (!proposalResponse.proposal?.id) throw new Error('Deriv returned an empty RANGE proposal.');
-
-        const buyResponse = await ws.send<BuyResponse>({
-          buy: proposalResponse.proposal.id,
-          price: stakeValue,
-        });
-        const contractId = buyResponse.buy?.contract_id;
-        if (!contractId) throw new Error('Deriv returned an empty RANGE contract ID.');
-        boughtContractId = contractId;
-        if (!mountedRef.current) return;
-        setStatus('RANGE contract open. Managing the 2-minute settlement…');
-        const estimatedExpiry = Date.now() + 120_000;
-        const initialContract = {
-          contractId,
-          expiresAt: estimatedExpiry,
-          remainingSeconds: 120,
-        };
-        setOpenContract(initialContract);
-        openContractRef.current = initialContract;
-        watchdog = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          cleanupSettlementRef.current = null;
-          setError('The RANGE contract did not settle within the 150-second safety window.');
-          setStatus('Settlement watchdog reached. ATM stopped.');
-          setIsActive(false);
-          isActiveRef.current = false;
-          setOpenContract(null);
-          openContractRef.current = null;
-          tradeInProgressRef.current = false;
-        }, 150_000);
-
-        const subscription = await ws.subscribe({
-          proposal_open_contract: 1,
-          contract_id: contractId,
-          subscribe: 1,
-        }, onSettlement);
-        if (settled || !mountedRef.current) {
-          void subscription.unsubscribe();
-          return;
-        }
-        unsubscribe = subscription.unsubscribe;
+        acquisitionComplete = true;
+        finishRound();
       } catch (tradeError) {
-        fail(tradeError);
+        stopAfterFailure(tradeError);
       } finally {
         if (mountedRef.current) setIsBuying(false);
       }
@@ -675,17 +860,19 @@ export function useStaysBetweenBot({
     isActive,
     isReady,
     signal,
-    channel?.high,
-    channel?.low,
+    channels?.outer.high,
+    channels?.outer.low,
+    channels?.inner?.high,
+    channels?.inner?.low,
     price,
     ws,
     activeSymbol,
     stake,
+    hedgeEnabled,
     takeProfit,
     stopLoss,
     stats.netProfit,
-    contract,
-    finishTrade,
+    contractRules,
   ]);
 
   const resetStats = useCallback(() => {
@@ -696,6 +883,8 @@ export function useStaysBetweenBot({
   return {
     channelWidthMode,
     setChannelWidthMode,
+    hedgeEnabled,
+    setHedgeEnabled,
     stake,
     setStake,
     takeProfit,
@@ -708,8 +897,10 @@ export function useStaysBetweenBot({
     error,
     status,
     signal,
-    lowBarrier: channel?.low ?? null,
-    highBarrier: channel?.high ?? null,
+    lowBarrier: channels?.outer.low ?? null,
+    highBarrier: channels?.outer.high ?? null,
+    innerLowBarrier: channels?.inner?.low ?? null,
+    innerHighBarrier: channels?.inner?.high ?? null,
     openContract,
     stats,
     resetStats,
