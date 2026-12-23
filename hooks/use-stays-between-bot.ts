@@ -556,22 +556,34 @@ export function useStaysBetweenBot({
         poc.contract_id === boughtContractId
       ) {
         const buyPrice = finiteNumber(poc.buy_price) ?? stakeValue;
-        const liveProfit = roundStake(Number(poc.bid_price ?? 0) - buyPrice);
+        const bidPrice = finiteNumber(poc.bid_price);
+        const liveProfit = bidPrice === undefined ? undefined : roundStake(bidPrice - buyPrice);
         const canSell = poc.is_valid_to_sell === 1 || poc.is_valid_to_sell === true;
-        const profitLock = liveProfit >= roundStake(stakeValue * 0.2);
+        const lockTarget = Math.max(0.05, roundStake(stakeValue * 0.08));
+        const remainingSeconds = poc.date_expiry
+          ? Math.max(0, Math.ceil((poc.date_expiry * 1000 - Date.now()) / 1000))
+          : openContractRef.current?.remainingSeconds ?? 0;
+        const liveProfitLabel = liveProfit === undefined
+          ? 'unavailable'
+          : `${liveProfit >= 0 ? '+' : '-'}$${Math.abs(liveProfit).toFixed(2)}`;
+        setStatus(
+          `Open RANGE (${remainingSeconds}s left) • Live P&L: ${liveProfitLabel} / Lock Target: +$${lockTarget.toFixed(2)}`
+        );
+        const profitLock = liveProfit !== undefined && liveProfit >= lockTarget;
         const currentSpot = finiteNumber(poc.current_spot);
         const highBarrier = finiteNumber(poc.high_barrier);
         const lowBarrier = finiteNumber(poc.low_barrier);
         const barrierWidth = highBarrier !== undefined && lowBarrier !== undefined
           ? highBarrier - lowBarrier
           : 0;
-        const barrierDanger = liveProfit > 0.02 &&
+        const barrierDanger = liveProfit !== undefined &&
+          liveProfit >= 0.02 &&
           currentSpot !== undefined &&
           highBarrier !== undefined &&
           lowBarrier !== undefined &&
           barrierWidth > 0 &&
-          (currentSpot >= highBarrier - barrierWidth * 0.2 ||
-            currentSpot <= lowBarrier + barrierWidth * 0.2);
+          (currentSpot >= highBarrier - barrierWidth * 0.25 ||
+            currentSpot <= lowBarrier + barrierWidth * 0.25);
 
         if (canSell && (profitLock || barrierDanger) && !sellInFlightRef.current) {
           sellInFlightRef.current = true;
